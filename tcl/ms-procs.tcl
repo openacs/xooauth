@@ -1117,6 +1117,11 @@ namespace eval ::ms {
         :property {scope {openid offline_access profile}}
         :property {response_type {code id_token}}
 
+        :public method session_policy_remember_supported_p {} {
+            # Use standard local sessions for this provider.
+            return 0
+        }
+
         :public method login_url {
             {-prompt}
             {-return_url ""}

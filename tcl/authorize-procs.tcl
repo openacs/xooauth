@@ -41,6 +41,65 @@ namespace eval ::xo {
             return [util_current_location]$partial_url
         }
 
+        # Opt in only when the site's policy permits a new local session
+        # after a successful provider sign-in using its existing SSO session.
+        :property {remember_local_session_p:boolean false}
+
+        # Subclasses can enable this only when their authentication code
+        # validates the provider assertion and returns verified_auth_time.
+        :property {verified_authentication_time_p:boolean false}
+
+        :public method session_policy_remember_supported_p {} {
+            # Return whether this provider can start a remembered local login.
+            return [expr {${:remember_local_session_p} || ${:verified_authentication_time_p}}]
+        }
+
+        :public method remembered_login_url {-return_url:required -subsite_id:required} {
+            # Start authorization with the user's remembered-session preference.
+            # @param return_url Local URL to visit after login.
+            # @param subsite_id Subsite whose persistence settings apply.
+            if {![:session_policy_remember_supported_p]
+                || ![security::session_policy::remember_allowed_p $subsite_id]} {
+                return [:login_url -return_url $return_url]
+            }
+            return [:login_url -return_url $return_url -session_policy_subsite_id $subsite_id]
+        }
+
+        :method issue_login_state {return_url subsite_id} {
+            set state [:encoded_state -return_url $return_url]
+            if {$subsite_id ne ""} {
+                set nonce [lindex [split $state .] 0]
+                set cookie [security::cookie_name "remember_idp_${nonce}"]
+                ad_set_signed_cookie -secure t -expire t -max_age 600 $cookie \
+                    [list [self] $state $subsite_id [ns_time]]
+                append state .remember
+            }
+            return $state
+        }
+
+        :method consume_login_state {state} {
+            set parts [split $state .]
+            if {[llength $parts] != 3 || [lindex $parts 2] ne "remember"} {
+                return ""
+            }
+            set nonce [lindex $parts 0]
+            if {![regexp {^[A-Za-z0-9_-]+$} $nonce]} {
+                return ""
+            }
+            set cookie [security::cookie_name "remember_idp_${nonce}"]
+            try {
+                lassign [ad_get_signed_cookie $cookie] registry expected_state subsite_id started_at
+            } on error {} {
+                return ""
+            }
+            ad_unset_cookie -secure t $cookie
+            if {$registry eq [self] && $expected_state eq [join [lrange $parts 0 1] .]
+                && [security::session_policy::remember_allowed_p $subsite_id]} {
+                return [list $subsite_id $started_at]
+            }
+            return ""
+        }
+
         :method encoded_state {{-return_url ""}} {
             set state [::xo::oauth::nonce]
             append state . [ns_base64urlencode $return_url]
@@ -57,6 +116,7 @@ namespace eval ::xo {
 
         :public method login_url {
             {-return_url ""}
+            {-session_policy_subsite_id ""}
             {-login}
         } {
             #
@@ -65,11 +125,15 @@ namespace eval ::xo {
             set base ${:base_url}/authorize
             set client_id ${:client_id}
             set scope ${:scope}
-            set state [:encoded_state -return_url $return_url]
+            set state [:issue_login_state $return_url $session_policy_subsite_id]
+            set max_age ""
+            if {$session_policy_subsite_id ne "" && ${:verified_authentication_time_p}} {
+                set max_age 0
+            }
             set redirect_uri [:qualified ${:responder_url}]
 
             return [export_vars -no_empty -base $base {
-                client_id redirect_uri state scope login
+                client_id redirect_uri state scope login max_age
             }]
         }
 
@@ -305,7 +369,28 @@ namespace eval ::xo {
                     # is activated.
                     #
                     if {!${:debug}} {
-                        ad_user_login -external_registry [self] $user_id
+                        lassign [:consume_login_state $state] subsite_id started_at
+                        set remember_p 0
+                        set authenticated_at ""
+                        if {$subsite_id ne ""} {
+                            if {${:verified_authentication_time_p}} {
+                                if {[dict exists $data verified_auth_time]} {
+                                    set authenticated_at [dict get $data verified_auth_time]
+                                    set now [ns_time]
+                                    set remember_p [expr {[string is entier -strict $authenticated_at]
+                                                          && $authenticated_at <= $now
+                                                          && $authenticated_at >= $started_at - 60}]
+                                }
+                            } else {
+                                set remember_p ${:remember_local_session_p}
+                            }
+                        }
+                        if {!$remember_p} {
+                            set authenticated_at ""
+                        }
+                        ad_user_login -external_registry [self] \
+                            -session_subsite_id $subsite_id -forever=$remember_p \
+                            -authenticated_at $authenticated_at $user_id
                     }
                 } else {
                     #
